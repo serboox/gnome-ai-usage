@@ -13,6 +13,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import agy_usage
+
 HOME = Path.home()
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "ai-usage"
 # The index outlives the transcripts it was built from, so it is user data
@@ -27,10 +29,13 @@ LOCK_PATH = CACHE_DIR / "token-stats.lock"
 
 CLAUDE_ROOTS = [HOME / ".claude" / "projects"]
 CODEX_ROOTS = [HOME / ".codex" / "sessions", HOME / ".codex" / "archived_sessions"]
+AGY_ROOTS = [HOME / ".gemini" / "antigravity-cli" / "conversations",
+             HOME / ".gemini" / "antigravity" / "conversations"]
 USAGE_PATH = HOME / ".claude" / "usage.json"
 
 SOURCE_CLAUDE = "claude"
 SOURCE_CODEX = "codex"
+SOURCE_AGY = "agy"
 UNKNOWN_MODEL = "unknown"
 # Claude Code writes locally generated placeholder replies under this model name.
 SYNTHETIC_MODEL = "<synthetic>"
@@ -381,6 +386,13 @@ def scan_file(db, path, source):
         else:
             records.extend(codex_records(raw, state))
 
+    save_messages(db, records)
+    save_samples(db, samples)
+    save_offset(db, path, end, state)
+    return len(records)
+
+
+def save_messages(db, records):
     # Claude Code rewrites a streaming response several times with growing
     # output counts, so every field keeps the largest value seen for its key.
     db.executemany(
@@ -388,17 +400,38 @@ def scan_file(db, path, source):
         "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
         "ts = min(ts, excluded.ts), input = max(input, excluded.input), "
         "cache_write = max(cache_write, excluded.cache_write), "
-        "cache_read = max(cache_read, excluded.cache_read), output = max(output, excluded.output)",
+        "cache_read = max(cache_read, excluded.cache_read), output = max(output, excluded.output), "
+        f"model = CASE WHEN model = '{UNKNOWN_MODEL}' THEN excluded.model ELSE model END",
         records,
     )
-    save_samples(db, samples)
+
+
+def save_offset(db, path, offset, state):
     db.execute(
         "-- name: SaveFileOffset :exec\n"
         "INSERT INTO files (path, offset, state) VALUES (?, ?, ?) "
         "ON CONFLICT(path) DO UPDATE SET offset = excluded.offset, state = excluded.state",
-        (str(path), end, json.dumps(state) if state else None),
+        (str(path), offset, json.dumps(state) if state else None),
     )
-    return len(records)
+
+
+def scan_agy_file(db, path):
+    """Antigravity keeps one SQLite database per conversation; it is re-read whole when it changes."""
+    row = db.execute("-- name: AgyFileState :one\nSELECT state FROM files WHERE path = ?", (str(path),)).fetchone()
+    try:
+        # A live conversation grows in its WAL while the main file stays unchanged.
+        stamp = [[stat.st_mtime_ns, stat.st_size] for stat in
+                 (candidate.stat() for candidate in (path, path.with_name(path.name + "-wal"))
+                  if candidate.exists())]
+        if row and json.loads(row[0] or "{}").get("stamp") == stamp:
+            return 0
+        found = agy_usage.usage_records(path, UNKNOWN_MODEL)
+    except (OSError, sqlite3.Error) as error:
+        print(f"warning: {path.name} skipped: {error}", file=sys.stderr)
+        return 0
+    save_messages(db, [(key, ts, SOURCE_AGY, *rest) for key, ts, *rest in found])
+    save_offset(db, path, 0, {"stamp": stamp})
+    return len(found)
 
 
 def scan(db):
@@ -408,6 +441,9 @@ def scan(db):
             if root.is_dir():
                 for path in sorted(root.rglob("*.jsonl")):
                     scanned += scan_file(db, path, source)
+    for root in AGY_ROOTS:
+        for path in sorted(root.glob("*.db")):
+            scanned += scan_agy_file(db, path)
     save_samples(db, live_samples())
     save_spend(db, live_spend())
     db.commit()
@@ -717,10 +753,11 @@ def write_cycles_csv(db, out_path):
     return len(records)
 
 
-def write_csv(db, out_path, granularity):
+def write_csv(db, out_path, granularity, only=()):
     if granularity == "cycle":
         return write_cycles_csv(db, out_path)
-    rows = sorted(aggregate(db, granularity).items())
+    rows = sorted((key, values) for key, values in aggregate(db, granularity).items()
+                  if not only or f"{key[1]}/{key[2]}" in only)
     with open(out_path, "w", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["period", "source", "model", "input", "cache_write",
@@ -785,6 +822,8 @@ def main():
     parser = argparse.ArgumentParser(description="Aggregate AI token usage from local transcripts.")
     parser.add_argument("--csv", metavar="PATH", help="export aggregated usage to a CSV file")
     parser.add_argument("--granularity", choices=[*GRANULARITY_FORMATS, "cycle"], default="day")
+    parser.add_argument("--only", metavar="SOURCE/MODEL", action="append", default=[],
+                        help="export only this model, e.g. codex/gpt-6.2-sol; repeatable, not used for cycles")
     args = parser.parse_args()
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -804,7 +843,7 @@ def main():
         daily_backup(db)
         write_stats(db)
         if args.csv:
-            count = write_csv(db, args.csv, args.granularity)
+            count = write_csv(db, args.csv, args.granularity, set(args.only))
             print(f"{count} rows -> {args.csv}")
         db.close()
     return 0

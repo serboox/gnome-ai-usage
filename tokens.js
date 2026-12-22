@@ -45,6 +45,8 @@ export const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'Jun
     'August', 'September', 'October', 'November', 'December'];
 export const WEEKDAYS = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'];
 
+const HOUR_MS = 3600 * 1000;
+
 const pad2 = (n) => String(n).padStart(2, '0');
 
 export function dayKey(date) {
@@ -83,6 +85,12 @@ function parseDayKey(key) {
     return new Date(y, m - 1, d);
 }
 
+function hourStart(key) {
+    const date = parseDayKey(key.slice(0, 10));
+    date.setHours(Number(key.slice(11, 13)));
+    return date;
+}
+
 // 842 · 12k · 3.4M · 217M · 1.70B — three significant digits at most.
 export function formatTokens(value) {
     if (!Number.isFinite(value) || value <= 0) return '0';
@@ -114,6 +122,15 @@ export function formatCount(value) {
 export function modelFamily(name) {
     const words = String(name ?? '').toLowerCase().match(/[a-z]+/g) ?? [];
     return words.find((word) => word !== 'claude') ?? null;
+}
+
+const VENDOR_WORDS = new Set(['claude', 'gemini', 'gpt']);
+
+// The product line a model belongs to: "claude-opus-5-6" → "opus",
+// "gpt-6.2-sol" → "sol", "gemini-4-neon" → "neon", "gpt-5.5" → "gpt-5.5".
+export function modelLine(name) {
+    const text = String(name ?? '').toLowerCase();
+    return (text.match(/[a-z]+/g) ?? []).find((word) => !VENDOR_WORDS.has(word)) ?? text;
 }
 
 // Same ids as token-stats.py: "session", "weekly_all", "weekly:<model family>".
@@ -244,6 +261,8 @@ export class TokenIndex {
         this.lastDate    = Number.isFinite(payload?.last_ts) ? new Date(payload.last_ts * 1000) : null;
         this.messageCount = payload?.messages ?? 0;
         this._models = new Map(Object.entries(payload?.models ?? {}));
+        this._payload = payload;
+        this._filtered = new Map();
 
         this._maps = new Map([
             [GRAN_HOUR, new Map()], [GRAN_BLOCK, new Map()], [GRAN_DAY, new Map()],
@@ -318,6 +337,69 @@ export class TokenIndex {
     currentCycle(id, now = Date.now()) {
         const seconds = now / 1000;
         return this.cycles(id).find((c) => c.start <= seconds && seconds < c.end) ?? null;
+    }
+
+    // The same index narrowed to one tool and/or one model line; null means any.
+    // Everything derived from it (heat scales, ranks, first date) follows the filter.
+    filtered(source = null, line = null) {
+        if (source === null && line === null) return this;
+        const cacheKey = `${source}|${line}`;
+        let index = this._filtered.get(cacheKey);
+        if (!index) {
+            index = new TokenIndex(this._filteredPayload(source, line));
+            this._filtered.set(cacheKey, index);
+        }
+        return index;
+    }
+
+    _filteredPayload(source, line) {
+        const hours = {};
+        let messages = 0;
+        for (const [hour, models] of Object.entries(this._payload?.hours ?? {})) {
+            const kept = Object.entries(models ?? {}).filter(([key]) =>
+                (source === null || this.sourceOf(key) === source) &&
+                (line === null || modelLine(this.modelName(key)) === line));
+            if (kept.length === 0) continue;
+            hours[hour] = Object.fromEntries(kept);
+            messages += kept.reduce((sum, [, values]) => sum + (values[FIELD_MESSAGES] ?? 0), 0);
+        }
+        const keys = Object.keys(hours).sort();
+        const seconds = (key) => (key ? hourStart(key).getTime() / 1000 : null);
+        return {
+            ...this._payload, hours, messages,
+            first_ts: seconds(keys[0]),
+            last_ts: seconds(keys[keys.length - 1]),
+        };
+    }
+
+    // [[line, tokens], ...], most used first.
+    modelLines() {
+        const totals = new Map();
+        for (const [key, tokens] of this.all.topModels(METRICS[0])) {
+            const line = modelLine(this.modelName(key));
+            totals.set(line, (totals.get(line) ?? 0) + tokens);
+        }
+        return [...totals.entries()].sort((a, b) => b[1] - a[1]);
+    }
+
+    sources() {
+        return [...new Set([...this.all.models.keys()].map((key) => this.sourceOf(key)))];
+    }
+
+    // Tokens in [start, end) of the models `accepts` approves. The index is hourly,
+    // so an hour that is only partly inside counts in proportion.
+    tokensBetween(start, end, accepts) {
+        const [from, to] = [hourKey(start), hourKey(end)];
+        let total = 0;
+        for (const [hour, agg] of this._maps.get(GRAN_HOUR)) {
+            if (hour < from || hour > to) continue;
+            const begins = hourStart(hour).getTime();
+            const inside = Math.min(end.getTime(), begins + HOUR_MS) - Math.max(start.getTime(), begins);
+            if (inside <= 0) continue;
+            for (const [key, values] of agg.models)
+                if (accepts(this.modelName(key))) total += sumTokens(values) * inside / HOUR_MS;
+        }
+        return total;
     }
 
     sourceOf(key) {

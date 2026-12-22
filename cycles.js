@@ -6,6 +6,8 @@ import { severityColor } from './colors.js';
 
 const METER_WIDTH = 130;
 const LIST_MAX_HEIGHT = 250;
+// Leaves room for the boosts block, so the popup still fits a 1080 px screen.
+const LIST_COMPACT_HEIGHT = 130;
 const SHORT_MONTHS = T.MONTH_NAMES.map((m) => m.slice(0, 3));
 
 const COLUMNS = [
@@ -71,7 +73,8 @@ export class CycleCalendar {
         this._year = new Date().getFullYear();
     }
 
-    build(index) {
+    build(index, compact = false) {
+        this._listHeight = compact ? LIST_COMPACT_HEIGHT : LIST_MAX_HEIGHT;
         this._index = index;
         this._spendUnit = index?.spendUnit ?? null;
         const cycles = index?.cycles(T.LIMIT_WEEKLY_ALL) ?? [];
@@ -178,7 +181,7 @@ export class CycleCalendar {
 
         const scroll = new St.ScrollView({
             style_class: 'aiu-cycle-scroll',
-            style: `max-height: ${LIST_MAX_HEIGHT}px;`,
+            style: `max-height: ${this._listHeight}px;`,
             hscrollbar_policy: St.PolicyType.NEVER,
             vscrollbar_policy: St.PolicyType.AUTOMATIC,
             overlay_scrollbars: false,

@@ -1,6 +1,6 @@
 # AI Usage Limits (cyberpunk) — GNOME Shell Extension
 
-A GNOME Shell extension that shows AI service usage limits in the panel, left of the clock. Currently supports Claude; Codex and Gemini support planned.
+A GNOME Shell extension that shows AI service usage limits in the panel, left of the clock. The panel shows Claude; the popup covers Claude, Codex and Antigravity (`agy`).
 
 ![AI Usage Limits — panel widget and popup showing current session and weekly usage](https://raw.githubusercontent.com/serboox/gnome-ai-usage/main/preview.png)
 
@@ -13,6 +13,7 @@ A GNOME Shell extension that shows AI service usage limits in the panel, left of
 - **Temporary boost chip** — a bolt plus `+50% · 16d` in the panel while a promotional limit boost is running, in a cool accent so it never reads as a warning
 - **Tokens spent in the current session window** after the session percentage and its reset time (`12% · 3h54m · Σ50.5M`), from local transcripts
 - **Digits are never truncated** — the panel gives the left box only half of what the clock leaves, so when neighbouring indicators crowd it the chip drops the progress bar first and the token count second, and brings them back once there is room
+- **Provider switch** in the popup: Claude (always first and selected on every open), Codex, Antigravity, and all tools together on the TOKENS tab
 - **Popup on click** with two tabs: **LIMITS** (current session + weekly limits per model) and **TOKENS** (token history heatmap)
 - **Auto-refresh** every 30 seconds from `~/.claude/usage.json`
 - **Manual refresh button** (↺) in the popup
@@ -20,11 +21,12 @@ A GNOME Shell extension that shows AI service usage limits in the panel, left of
 
 ## Compatibility
 
-Tested on **GNOME Shell 49.6** (Fedora, Wayland). The extension declares compatibility with GNOME Shell 45–49, but only 49.6 has been verified. Feedback on other versions is welcome.
+Tested on **GNOME Shell 49.6 and 50.6** (Fedora, Wayland). The extension declares compatibility with GNOME Shell 45–50, but only these two have been verified. Feedback on other versions is welcome.
 
 ## Requirements
 
-- GNOME Shell 45–49
+- GNOME Shell 45–50
+- Optional: the `codex` and `agy` command line tools, signed in. A tool that is neither installed nor used is not shown
 - [`fetch-usage.sh`](https://github.com/serboox/gnome-ai-usage/wiki) script that writes usage data to `~/.claude/usage.json`
 
 ## Installation
@@ -67,6 +69,24 @@ The extension reads `~/.claude/usage.json`. Expected structure:
 }
 ```
 
+## Codex and Antigravity
+
+`provider-limits.py` asks the tools themselves, so it needs no tokens or keys of its own:
+
+- **Codex** — a short-lived `codex app-server` answers `account/rateLimits/read` (plan, credits, spend
+  cap, limit windows) and `account/usage/read` (tokens per day for the whole account). Plans billed by
+  usage have no 5-hour or weekly window; the popup then shows the plan, the credit state and the token
+  activity. The days are the ones the server reports.
+- **Antigravity** — `agy usage --json` reports a 5-hour and a weekly quota for the Gemini models and
+  another pair for the Claude and GPT models.
+
+The result goes to `~/.cache/ai-usage/provider-limits.json`. Starting both tools takes about five seconds
+and 300 MB, so it runs every 15 minutes, when the popup opens with a reading older than 2 minutes, and on
+the ↻ button. If a tool fails, the last good reading stays with its age and the reason in the footer.
+
+The activity chart covers 14, 30 or 90 days. A day far above all others is cut to fit and marked with an
+amber cap, so that the other days stay readable; hover a bar for its exact value.
+
 ## Temporary boosts
 
 Anthropic occasionally raises limits for a while ("Your weekly Claude Code limit is 50%
@@ -103,7 +123,7 @@ malformed file simply means no boosts are shown.
 ## Token history
 
 The **TOKENS** tab shows how many tokens were sent and received, built from the local
-transcripts Claude Code and Codex already keep:
+transcripts Claude Code, Codex and Antigravity already keep:
 
 - `~/.claude/projects/**/*.jsonl` — every assistant response carries a `usage` block
   (input, cache write, cache read, output). A response is logged once per content block and
@@ -112,6 +132,9 @@ transcripts Claude Code and Codex already keep:
 - `~/.codex/sessions/**` and `~/.codex/archived_sessions/**` — `token_count` events hold a
   running total, so usage is the delta between consecutive totals. Codex reports cached
   input inside `input_tokens`; it is split out into the cache-read column.
+- `~/.gemini/antigravity-cli/conversations/*.db` and `~/.gemini/antigravity/conversations/*.db` — each
+  answer has a protobuf usage block. The format is not published, so an Antigravity update may break it;
+  an unreadable file is skipped with a warning.
 
 The first scan reaches back as far as those transcripts do (Claude Code prunes old sessions
 according to its `cleanupPeriodDays` setting). After that the index keeps every response it has
@@ -153,6 +176,8 @@ Views:
   whichever month you look at; the warm colors are reserved for the top quarter.
 - Metric chips switch what is counted: **ALL** (everything), **IN** (input + cache write +
   cache read), **OUT**, **NO CACHE** (input + output).
+- **MODEL** chips narrow everything on the tab, including the heat scale, ranks and the CSV export, to one
+  model line (Opus, Sonnet, Neon, …) of the tool chosen above.
 - Hovering a tile shows the breakdown by token type and model, its rank among all periods of
   that size, and how it compares with the average. The title (▴) climbs one level up; the
   mouse wheel over the grid pages through periods; **NOW** jumps back to the present.
@@ -163,6 +188,7 @@ Views:
 
   ```bash
   python3 token-stats.py --csv tokens.csv --granularity day   # hour|day|week|month|year
+  python3 token-stats.py --csv sol.csv --only codex/gpt-6.2-sol   # repeatable
   ```
 
 ## Tokens per 1% of a limit and weekly cycles
@@ -202,7 +228,7 @@ within an unchanged cycle window a recomputation can only raise its stored value
 itself moved, the new token counts replace the old ones), so the history survives changes to how
 cycles are derived as well as pruned transcripts.
 
-Tests: `gjs -m tests/tokens.test.js`, `gjs -m tests/colors.test.js`, `gjs -m tests/panelfit.test.js` and `python3 -m unittest discover -s tests`.
+Tests: `gjs -m tests/tokens.test.js`, `gjs -m tests/colors.test.js`, `gjs -m tests/panelfit.test.js`, `gjs -m tests/providers.test.js` and `python3 -m unittest discover -s tests`.
 
 ## fetch-usage.sh
 

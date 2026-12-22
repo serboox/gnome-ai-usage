@@ -301,6 +301,82 @@ class TokenStatsTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][2], 0)
 
+    def write_agy(self, generations, name="chat"):
+        """generations: [(response id, input, cache read, output, model name)]."""
+        def varint(value):
+            out = b""
+            while value > 0x7F:
+                out += bytes([value & 0x7F | 0x80])
+                value >>= 7
+            return out + bytes([value])
+
+        def field(number, value):
+            if isinstance(value, int):
+                return varint(number << 3) + varint(value)
+            return varint(number << 3 | 2) + varint(len(value)) + value
+
+        folder = self.home / ".gemini" / "antigravity-cli" / "conversations"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{name}.db"
+        path.unlink(missing_ok=True)
+        db = sqlite3.connect(path)
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("CREATE TABLE gen_metadata (idx integer, data blob)")
+        db.execute("CREATE TABLE steps (idx integer, metadata blob)")
+        for index, (response, inp, cached, out, model) in enumerate(generations):
+            usage = (field(1, 7) + field(2, inp) + field(3, out) + field(5, cached) + field(11, response)
+                     if out else field(1, 7))
+            chat = field(4, usage) + (field(19, model) if model else b"")
+            db.execute("INSERT INTO gen_metadata VALUES (?, ?)", (index, field(1, chat)))
+            step = field(1, field(1, 1797750627 + index)) + field(9, usage) + field(20, field(3, index))
+            db.execute("INSERT INTO steps VALUES (?, ?)", (index, step))
+        db.commit()
+        db.close()
+        return path
+
+    def agy_rows(self, stats):
+        return {key: [sum(hour[key][i] for hour in stats["hours"].values() if key in hour) for i in range(5)]
+                for key, model in stats["models"].items() if model["source"] == "agy"}
+
+    def test_agy_conversations_are_counted_once(self):
+        first = (b"r1", 10, 1000, 5, b"gemini-4-neon-tiered-high")
+        path = self.write_agy([first, (b"", 0, 0, 0, None)])
+        self.assertEqual(self.agy_rows(self.run_script()), {"agy/gemini-4-neon": [10, 0, 1000, 5, 1]})
+        self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+        self.write_agy([first, (b"r2", 20, 0, 7, None)])
+        self.write_agy([first], name="fork")
+        self.assertEqual(self.agy_rows(self.run_script()), {"agy/gemini-4-neon": [30, 0, 1000, 12, 2]})
+
+    def test_broken_agy_database_does_not_stop_the_scan(self):
+        self.write_agy([(b"r1", 1, 0, 1, b"gemini-4-neon")])
+        (self.home / ".gemini" / "antigravity-cli" / "conversations" / "bad.db").write_bytes(b"not a database")
+        self.assertEqual(len(self.agy_rows(self.run_script())), 1)
+
+    def test_unreadable_step_does_not_stop_the_scan(self):
+        path = self.write_agy([(b"r1", 1, 0, 1, b"gemini-4-neon")])
+        db = sqlite3.connect(path)
+        db.execute("INSERT INTO steps VALUES (9, 'text')")
+        db.commit()
+        db.close()
+        self.assertEqual(len(self.agy_rows(self.run_script())), 1)
+
+    def test_answer_waits_for_its_time_and_model(self):
+        path = self.write_agy([(b"r1", 1, 0, 1, None), (b"r2", 1, 0, 1, None)])
+        db = sqlite3.connect(path)
+        db.execute("DELETE FROM steps WHERE idx = 1")
+        db.commit()
+        db.close()
+        self.assertEqual(self.agy_rows(self.run_script()), {"agy/unknown": [1, 0, 0, 1, 1]})
+        self.write_agy([(b"r1", 1, 0, 1, b"gemini-4-neon"), (b"r2", 1, 0, 1, None)])
+        self.assertEqual(self.agy_rows(self.run_script()), {"agy/gemini-4-neon": [2, 0, 0, 2, 2]})
+
+    def test_csv_export_can_be_narrowed_to_models(self):
+        self.write_agy([(b"r1", 1, 0, 1, b"gemini-4-neon"), (b"r2", 1, 0, 1, b"gemini-4-carbon")])
+        out = self.home / "out.csv"
+        self.run_script("--csv", str(out), "--only", "agy/gemini-4-neon")
+        with open(out, newline="") as handle:
+            self.assertEqual([row["model"] for row in csv.DictReader(handle)], ["gemini-4-neon"])
+
     def test_csv_export_matches_totals(self):
         (self.projects / "a.jsonl").write_text(
             claude_line("msg_1", "req_1", "2026-09-24T10:00:00Z", USAGE) +

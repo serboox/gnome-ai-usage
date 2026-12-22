@@ -1,8 +1,8 @@
 {
   "name": "AI Usage Limits (cyberpunk)",
   "uuid": "ai-usage@serboox.github.io",
-  "description": "Shows AI service usage limits in the panel. Currently supports Claude; Codex and Gemini support planned.",
+  "description": "Shows AI service usage limits in the panel. Claude in the panel; Claude, Codex and Antigravity limits and token history in the popup.",
   "version": 1,
   "url": "https://github.com/serboox/gnome-ai-usage",
-  "shell-version": ["45", "46", "47", "48", "49"]
+  "shell-version": ["45", "46", "47", "48", "49", "50"]
 }

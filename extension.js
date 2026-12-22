@@ -10,11 +10,19 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import { TokenCalendar } from './calendar.js';
 import { CycleCalendar } from './cycles.js';
-import { hexToRgb, severityColor } from './colors.js';
+import { severityColor } from './colors.js';
 import { planPanelFit } from './panelfit.js';
 import {
+    ACTIVITY_PERIODS, PROVIDERS, PROVIDER_AGY, PROVIDER_CLAUDE, PROVIDER_CODEX,
+    accountSeries, agyLimitCovers, indexSeries, limitGroups, planName, seriesTotal, tightestLimit,
+} from './providers.js';
+import { buildActivity, buildProviderStrip } from './providerview.js';
+import {
+    BOOST_COLOR, divider, hbox, label, makeBoltIcon, makeClaudeIcon, makePanelBar, progressRow, vbox,
+} from './widgets.js';
+import {
     TokenIndex, formatTokens, formatCount, limitId,
-    sumTokens, tokensPerPercent, formatMoney, MONTH_NAMES,
+    sumTokens, tokensPerPercent, formatMoney, addDays, shortModelName, METRICS, MONTH_NAMES,
 } from './tokens.js';
 
 const HOME        = GLib.get_home_dir();
@@ -23,19 +31,21 @@ const BOOSTS_PATH = GLib.build_filenamev([HOME, '.claude', 'usage-boosts.json'])
 const FETCH_SCRIPT = GLib.build_filenamev([HOME, '.claude', 'fetch-usage.sh']);
 const TOKEN_STATS_PATH = GLib.build_filenamev([GLib.get_user_cache_dir(), 'ai-usage', 'token-stats.json']);
 const TOKEN_SCRIPT_NAME = 'token-stats.py';
+const SIGTERM = 15;
+const PROVIDER_SCRIPT_NAME = 'provider-limits.py';
+const PROVIDER_LIMITS_PATH = GLib.build_filenamev([GLib.get_user_cache_dir(), 'ai-usage', 'provider-limits.json']);
 
 const POLL_INTERVAL = 10;     // seconds between file re-reads
 const STALE_AFTER   = 150;    // seconds before the data is flagged as stale
 const TOKEN_SCAN_INTERVAL = 300; // seconds between background transcript scans
 const TOKEN_SCAN_ON_OPEN_AFTER = 60; // opening the tokens tab rescans older stats
-const BAR_WIDTH     = 320;   // px, popup progress bar
-const BAR_SEGMENTS  = 32;
+// Asking Codex and Antigravity starts their command line tools, which takes a
+// few seconds and hundreds of megabytes, so it happens far less often.
+const PROVIDER_FETCH_INTERVAL = 900; // seconds
+const PROVIDER_FETCH_ON_OPEN_AFTER = 120;
+const PROVIDER_STALE_AFTER = 2 * PROVIDER_FETCH_INTERVAL;
 const PANEL_BAR_SEGMENTS = 8;
 const PANEL_CHIP_SPACING = 7; // px between the items of the panel chip
-const CLAUDE_COLOR  = '#D4875F';
-const BAR_TRACK     = '#111A24';
-// The same mint as the low-usage severity green; the bolt icon tells them apart.
-const BOOST_COLOR   = '#7ED99F';
 
 const HEADER_SIDE_WIDTH = 240;
 
@@ -368,181 +378,6 @@ function timeAgo(date) {
     return `${Math.round(s / 60)} min ago`;
 }
 
-// ── Claude starburst icon ─────────────────────────────────────────────────────
-
-function makeClaudeIcon(size) {
-    const area = new St.DrawingArea({
-        width: size,
-        height: size,
-        y_align: Clutter.ActorAlign.CENTER,
-    });
-    area.connect('repaint', (widget) => {
-        const cr = widget.get_context();
-        cr.translate(size / 2, size / 2);
-        const [ir, ig, ib] = hexToRgb(CLAUDE_COLOR);
-        cr.setSourceRGBA(ir, ig, ib, 1.0);
-
-        const n  = 12;
-        const hw = size * 0.065;   // petal half-width
-        const ty = -size * 0.44;   // petal top (from center)
-        const by =  size * 0.065;  // petal bottom (from center, extends past center)
-        const ph = by - ty;        // petal height
-        const r  = hw;             // corner radius = half-width → rounded caps
-
-        for (let i = 0; i < n; i++) {
-            cr.save();
-            cr.rotate((i / n) * 2 * Math.PI);
-
-            const x = -hw, y = ty, w = hw * 2, h = ph;
-            cr.newPath();
-            cr.moveTo(x + r, y);
-            cr.lineTo(x + w - r, y);
-            cr.arc(x + w - r, y + r, r, -Math.PI / 2, 0);
-            cr.lineTo(x + w, y + h - r);
-            cr.arc(x + w - r, y + h - r, r, 0, Math.PI / 2);
-            cr.lineTo(x + r, y + h);
-            cr.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI);
-            cr.lineTo(x, y + r);
-            cr.arc(x + r, y + r, r, Math.PI, 3 * Math.PI / 2);
-            cr.closePath();
-            cr.fill();
-
-            cr.restore();
-        }
-
-        cr.$dispose();
-    });
-    return area;
-}
-
-// ── boost bolt icon ───────────────────────────────────────────────────────────
-
-// Bolt outline in a unit square, scaled to the requested size.
-const BOLT_PATH = [
-    [0.60, 0.00], [0.17, 0.57], [0.45, 0.57],
-    [0.37, 1.00], [0.83, 0.41], [0.53, 0.41],
-];
-
-function makeBoltIcon(size, color = BOOST_COLOR) {
-    const area = new St.DrawingArea({
-        width: size,
-        height: size,
-        y_align: Clutter.ActorAlign.CENTER,
-    });
-    area.connect('repaint', (widget) => {
-        const cr = widget.get_context();
-        const [r, g, b] = hexToRgb(color);
-        cr.setSourceRGBA(r, g, b, 1.0);
-
-        cr.newPath();
-        BOLT_PATH.forEach(([x, y], i) => {
-            if (i === 0) cr.moveTo(x * size, y * size);
-            else cr.lineTo(x * size, y * size);
-        });
-        cr.closePath();
-        cr.fill();
-
-        cr.$dispose();
-    });
-    return area;
-}
-
-// ── horizontal progress bar (Cairo) ──────────────────────────────────────────
-
-// Segmented "power cell" bar: whole segments light up, the partial one is
-// drawn proportionally so small changes stay visible. Each segment keeps the
-// severity colour of its own position, so the lit edge matches the number.
-function makePanelBar(w, h, segments) {
-    const area = new St.DrawingArea({
-        width: w,
-        height: h,
-        y_align: Clutter.ActorAlign.CENTER,
-    });
-    area._pct = 0;
-    const segmentColors = Array.from({ length: segments },
-        (_, i) => hexToRgb(severityColor((i + 0.5) / segments * 100)));
-
-    area.connect('repaint', (widget) => {
-        const cr   = widget.get_context();
-        const gap  = segments >= 16 ? 3 : 1.5;
-        const segW = (w - gap * (segments - 1)) / segments;
-        const lit  = Math.max(0, Math.min(1, widget._pct / 100)) * segments;
-        const [tr, tg, tb] = hexToRgb(BAR_TRACK);
-
-        for (let i = 0; i < segments; i++) {
-            const x = i * (segW + gap);
-            cr.setSourceRGBA(tr, tg, tb, 1.0);
-            cr.rectangle(x, 0, segW, h);
-            cr.fill();
-
-            const fraction = Math.max(0, Math.min(1, lit - i));
-            if (fraction > 0) {
-                const [rr, gg, bb] = segmentColors[i];
-                cr.setSourceRGBA(rr, gg, bb, 1.0);
-                cr.rectangle(x, 0, segW * fraction, h);
-                cr.fill();
-            }
-        }
-
-        cr.$dispose();
-    });
-
-    return area;
-}
-
-// ── popup helpers ─────────────────────────────────────────────────────────────
-
-function label(text, styleClass, props = {}) {
-    return new St.Label({ text, style_class: styleClass, ...props });
-}
-
-function hbox(styleClass = '', props = {}) {
-    return new St.BoxLayout({ style_class: styleClass, ...props });
-}
-
-function vbox(styleClass = '', props = {}) {
-    return new St.BoxLayout({
-        orientation: Clutter.Orientation.VERTICAL,
-        style_class: styleClass,
-        ...props,
-    });
-}
-
-function divider() {
-    return new St.Widget({ style_class: 'aiu-divider', x_expand: true });
-}
-
-//   [Title            ]  [▮▮▮▮▮▮▯▯▯▯▯▯]  X% used
-//   [Subtitle         ]
-function progressRow(title, subtitle, pct, rightText) {
-    const hasPct      = Number.isFinite(pct);
-    const safe        = hasPct ? Math.min(100, Math.max(0, pct)) : 0;
-    const color       = severityColor(safe);
-    const displayText = rightText !== undefined
-        ? rightText
-        : (hasPct ? `${Math.round(pct)}% used` : '—');
-
-    const root = hbox('aiu-row');
-
-    const left = vbox('', { x_expand: true });
-    left.add_child(label(title, 'aiu-row-title'));
-    if (subtitle)
-        left.add_child(label(subtitle, 'aiu-row-sub'));
-    root.add_child(left);
-
-    const barArea = makePanelBar(BAR_WIDTH, 8, BAR_SEGMENTS);
-    barArea._pct = safe;
-
-    const right = hbox('', { style: 'spacing: 12px;', y_align: Clutter.ActorAlign.CENTER });
-    right.add_child(barArea);
-    const value = label(displayText, 'aiu-row-value');
-    value.style = `color: ${hasPct ? color : '#55697e'};`;
-    right.add_child(value);
-    root.add_child(right);
-
-    return root;
-}
-
 // ── extension ─────────────────────────────────────────────────────────────────
 
 // "8 Jul 2026"
@@ -568,15 +403,23 @@ export default class AiUsageExtension extends Extension {
         this._fetchedAt    = null;
         this._history      = new Map();
         this._tab          = TAB_LIMITS;
+        // null means every tool together, which only the tokens tab offers.
+        this._provider     = PROVIDER_CLAUDE;
+        this._activityDays = ACTIVITY_PERIODS[1];
+        this._providerData = null;
+        this._providerTimer = null;
+        this._providerFetching = false;
+        this._strip        = null;
         this._tokenIndex   = null;
         this._tokenScanning = false;
         this._tokenError   = null;
         this._cancellable  = new Gio.Cancellable();
-        this._tokenProcs   = new Set();
+        this._scriptProcs   = new Set();
         this._cycleCalendar = new CycleCalendar();
         this._calendar     = new TokenCalendar({
             onExport: (gran) => this._exportTokens(gran),
             onRescan: () => this._scanTokens(),
+            onFilter: () => this._updateTokenStatus(),
         });
 
         // Panel button — mirrors system-monitor-next pattern:
@@ -640,7 +483,10 @@ export default class AiUsageExtension extends Extension {
 
         Main.panel.menuManager.addMenu(this._tray.menu);
         this._tray.menu.connect('open-state-changed', (_m, open) => {
-            if (open) this._buildPopup();
+            if (!open) return;
+            this._provider = PROVIDER_CLAUDE;
+            this._buildPopup();
+            this._fetchProvidersIfOlder(PROVIDER_FETCH_ON_OPEN_AFTER);
         });
 
         this._refresh();
@@ -653,6 +499,12 @@ export default class AiUsageExtension extends Extension {
         this._scanTokens();
         this._tokenTimer = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, TOKEN_SCAN_INTERVAL, () => {
             this._scanTokens();
+            return GLib.SOURCE_CONTINUE;
+        });
+
+        this._loadProviderLimits(() => this._fetchProvidersIfOlder(PROVIDER_FETCH_INTERVAL));
+        this._providerTimer = GLib.timeout_add_seconds(GLib.PRIORITY_LOW, PROVIDER_FETCH_INTERVAL, () => {
+            this._fetchProviders();
             return GLib.SOURCE_CONTINUE;
         });
 
@@ -673,7 +525,15 @@ export default class AiUsageExtension extends Extension {
     // Rebuilding the tokens tab on every usage.json write would reset the
     // hovered cell, so only the limits tab follows the fetcher live.
     _rebuildLimitsIfOpen() {
-        if (this._tray?.menu?.isOpen && this._tab === TAB_LIMITS) this._buildPopup();
+        if (!this._tray?.menu?.isOpen) return;
+        if (this._tab === TAB_LIMITS && this._provider === PROVIDER_CLAUDE) this._buildPopup();
+        else this._fillStrip();
+    }
+
+    _rebuildProviderIfOpen() {
+        if (!this._tray?.menu?.isOpen) return;
+        if (this._tab === TAB_LIMITS && this._provider !== PROVIDER_CLAUDE) this._buildPopup();
+        else this._fillStrip();
     }
 
     // ── data refresh ───────────────────────────────────────────────────────
@@ -811,13 +671,13 @@ export default class AiUsageExtension extends Extension {
 
     // Parsing gigabytes of transcripts must never block the compositor, so it
     // runs in a niced child process that writes a small pre-aggregated JSON.
-    _runTokenScript(args, onDone) {
+    _runScript(name, args, onDone) {
         const python = GLib.find_program_in_path('python3');
         if (!python) {
             onDone(false, 'python3 not found');
             return;
         }
-        const script = GLib.build_filenamev([this.path, TOKEN_SCRIPT_NAME]);
+        const script = GLib.build_filenamev([this.path, name]);
         // Bound to this enable() cycle: after disable() the callback must not
         // touch the state of a later enable().
         const cancellable = this._cancellable;
@@ -829,9 +689,9 @@ export default class AiUsageExtension extends Extension {
             onDone(false, e.message);
             return;
         }
-        this._tokenProcs.add(proc);
+        this._scriptProcs.add(proc);
         proc.communicate_utf8_async(null, cancellable, (source, result) => {
-            this._tokenProcs?.delete(source);
+            this._scriptProcs?.delete(source);
             let ok = false;
             let output = '';
             try {
@@ -865,15 +725,16 @@ export default class AiUsageExtension extends Extension {
 
     _applyTokenStats() {
         this._updateTokenLabels();
-        this._updateTokenStatus();
         if (this._tray?.menu?.isOpen && this._tab === TAB_TOKENS)
             this._calendar.setIndex(this._tokenIndex);
+        this._updateTokenStatus();
         // The limits tab shows per-percent rates and cycles from the same index.
-        this._rebuildLimitsIfOpen();
+        if (this._provider === PROVIDER_CLAUDE) this._rebuildLimitsIfOpen();
+        else this._rebuildProviderIfOpen();
     }
 
     _updateTokenStatus() {
-        const index = this._tokenIndex;
+        const index = this._calendar.index ?? this._tokenIndex;
         if (this._tokenScanning) {
             this._calendar.setStatus('SCANNING TRANSCRIPTS…');
         } else if (this._tokenError) {
@@ -889,7 +750,7 @@ export default class AiUsageExtension extends Extension {
         if (this._tokenScanning) return;
         this._tokenScanning = true;
         this._updateTokenStatus();
-        this._runTokenScript([], (ok, message) => {
+        this._runScript(TOKEN_SCRIPT_NAME, [], (ok, message) => {
             this._tokenScanning = false;
             this._tokenError = ok ? null : (message || 'unknown error');
             this._loadTokenStats();
@@ -897,13 +758,24 @@ export default class AiUsageExtension extends Extension {
     }
 
     _exportTokens(granularity) {
+        if (!this._tokenIndex) {
+            this._calendar.setStatus('NOTHING TO EXPORT YET');
+            return;
+        }
         const dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ?? HOME;
         const stamp = GLib.DateTime.new_now_local().format('%Y%m%d-%H%M%S');
-        const path = GLib.build_filenamev([dir, `ai-tokens-${granularity}-${stamp}.csv`]);
+        // Weekly cycles always cover every Claude model.
+        const models = granularity === 'cycle' ? null : this._calendar.exportModels;
+        const scope = models ? `-${this._calendar.filterName}` : '';
+        const path = GLib.build_filenamev([dir, `ai-tokens-${granularity}${scope}-${stamp}.csv`]);
         const shown = path.startsWith(HOME) ? `~${path.slice(HOME.length)}` : path;
 
+        const args = ['--csv', path, '--granularity', granularity,
+            // No model has an empty name, so an empty filter exports an empty table.
+            ...(models?.length === 0 ? [''] : models ?? []).flatMap((model) => ['--only', model])];
+
         this._calendar.setStatus(`EXPORTING ${granularity.toUpperCase()}…`);
-        this._runTokenScript(['--csv', path, '--granularity', granularity], (ok, message) => {
+        this._runScript(TOKEN_SCRIPT_NAME, args, (ok, message) => {
             if (ok) {
                 this._calendar.setStatus(`SAVED → ${shown}`);
                 Main.notify('AI Usage Limits', `Token usage (${granularity}) exported to ${shown}`);
@@ -912,6 +784,55 @@ export default class AiUsageExtension extends Extension {
                 this._calendar.setStatus(`EXPORT FAILED · ${message}`, true);
             }
         });
+    }
+
+    // ── Codex and Antigravity limits ───────────────────────────────────────
+
+    _loadProviderLimits(onLoaded = null) {
+        const cancellable = this._cancellable;
+        Gio.File.new_for_path(PROVIDER_LIMITS_PATH).load_contents_async(cancellable, (file, result) => {
+            if (cancellable.is_cancelled()) return;
+            try {
+                const [, bytes] = file.load_contents_finish(result);
+                this._providerData = JSON.parse(new TextDecoder().decode(bytes));
+                this._recordProviderSamples();
+            } catch (e) {
+                if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                    console.warn(`ai-usage: cannot read ${PROVIDER_LIMITS_PATH}: ${e.message}`);
+            }
+            this._rebuildProviderIfOpen();
+            onLoaded?.();
+        });
+    }
+
+    _recordProviderSamples() {
+        for (const { key } of PROVIDERS) {
+            const reading = this._providerData?.[key];
+            if (!reading?.fetched_at || reading.error) continue;
+            for (const item of limitGroups(key, reading).flatMap((group) => group.items)) {
+                const time = reading.fetched_at * 1000;
+                if (!Number.isFinite(item.percent) || this._history.get(item.key)?.at(-1)?.t === time) continue;
+                // An untouched window reports "now + its length" as the reset, which
+                // moves with every reading and would look like a new period each time.
+                recordSample(this._history, item.key, item.percent, item.percent > 0 ? item.resets_at : null, time);
+            }
+        }
+    }
+
+    _fetchProviders() {
+        if (this._providerFetching) return;
+        this._providerFetching = true;
+        this._runScript(PROVIDER_SCRIPT_NAME, [], (ok, message) => {
+            this._providerFetching = false;
+            if (!ok) console.warn(`ai-usage: ${PROVIDER_SCRIPT_NAME} failed: ${message}`);
+            this._loadProviderLimits();
+        });
+    }
+
+    _fetchProvidersIfOlder(seconds) {
+        const newest = Math.max(0, ...Object.values(this._providerData ?? {})
+            .map((reading) => reading?.fetched_at ?? 0));
+        if (Date.now() / 1000 - newest > seconds) this._fetchProviders();
     }
 
     // ── popup ──────────────────────────────────────────────────────────────
@@ -926,7 +847,8 @@ export default class AiUsageExtension extends Extension {
         title.add_child(label('//', 'aiu-title-slash'));
         title.add_child(label('USAGE', 'aiu-title'));
         header.add_child(title);
-        header.add_child(label('TEAM', 'aiu-tag', { y_align: Clutter.ActorAlign.CENTER }));
+        if (this._provider === PROVIDER_CLAUDE)
+            header.add_child(label('TEAM', 'aiu-tag', { y_align: Clutter.ActorAlign.CENTER }));
 
         // Equal fixed-width sides keep the tabs at the true centre of the popup
         // whatever the width of the title.
@@ -949,6 +871,7 @@ export default class AiUsageExtension extends Extension {
             tab.connect('clicked', () => {
                 if (this._tab === key) return;
                 this._tab = key;
+                if (key === TAB_LIMITS) this._provider ??= PROVIDER_CLAUDE;
                 this._buildPopup();
             });
             tabs.add_child(tab);
@@ -968,8 +891,16 @@ export default class AiUsageExtension extends Extension {
         root.add_child(this._buildHeader());
         root.add_child(new St.Widget({ style_class: 'aiu-scanline', x_expand: true }));
 
+        this._strip = hbox('aiu-strip', { x_expand: true });
+        this._strip.connect('destroy', (actor) => {
+            if (this._strip === actor) this._strip = null;
+        });
+        root.add_child(this._strip);
+        this._fillStrip();
+
         if (this._tab === TAB_TOKENS) {
             root.add_child(calendarActor);
+            this._calendar.setSource(this._provider);
             this._calendar.setIndex(this._tokenIndex);
             this._updateTokenStatus();
             const ageSec = this._tokenIndex?.generatedAt
@@ -978,7 +909,196 @@ export default class AiUsageExtension extends Extension {
             return;
         }
 
-        this._buildLimits(root);
+        if (this._provider === PROVIDER_CLAUDE) this._buildLimits(root);
+        else this._buildProviderLimits(root);
+    }
+
+    // ── provider switch ────────────────────────────────────────────────────
+
+    // A tool nobody installed and nobody used stays out of the way.
+    _visibleProviders() {
+        const used = new Set(this._tokenIndex?.sources() ?? []);
+        return PROVIDERS.filter(({ key }) =>
+            key === PROVIDER_CLAUDE || used.has(key) || this._providerData?.[key]?.installed);
+    }
+
+    _limitItems(provider) {
+        if (provider === PROVIDER_CLAUDE) return this._data ? normalizeLimits(this._data) : [];
+        return limitGroups(provider, this._providerData?.[provider]).flatMap((group) => group.items);
+    }
+
+    _limitCard(provider) {
+        const items = this._limitItems(provider);
+        const worst = tightestLimit(items);
+        if (worst) {
+            const until = worst.percent > 0 ? compactUntil(worst.resets_at) : '';
+            const reset = until === '↺' ? ' · resetting' : until ? ` · resets in ${until}` : '';
+            const window = worst.group === 'session' ? '5-HOUR' : worst.group.toUpperCase();
+            return {
+                value: fmt(worst.percent),
+                percent: worst.percent,
+                note: worst.percent > 0 ? `${window}${reset}` : 'NOTHING USED',
+            };
+        }
+        const reading = this._providerData?.[provider];
+        if (provider === PROVIDER_CODEX && reading?.plan) {
+            const week = seriesTotal(accountSeries(reading.daily, 7));
+            return { value: formatTokens(week), percent: null, note: 'TOKENS IN 7 DAYS' };
+        }
+        return { value: '—', percent: null, note: this._providerFetching ? 'LOADING…' : 'NO READING' };
+    }
+
+    _tokenCard(provider) {
+        const month = indexSeries(this._tokenIndex?.filtered(provider), ACTIVITY_PERIODS[1]);
+        return { value: formatTokens(seriesTotal(month)), percent: null, note: 'TOKENS IN 30 DAYS' };
+    }
+
+    _fillStrip() {
+        if (!this._strip) return;
+        const providers = this._visibleProviders();
+        this._strip.visible = providers.length > 1;
+        const describe = this._tab === TAB_TOKENS
+            ? (key) => this._tokenCard(key) : (key) => this._limitCard(key);
+        const cards = providers.map(({ key, label: name }) => ({ key, name, ...describe(key) }));
+        if (this._tab === TAB_TOKENS) cards.push({ key: null, name: 'ALL TOOLS', ...describe(null) });
+        buildProviderStrip(this._strip, cards, this._provider, (key) => {
+            if (this._provider === key) return;
+            this._provider = key;
+            this._buildPopup();
+        });
+    }
+
+    // ── Codex and Antigravity screens ──────────────────────────────────────
+
+    _buildProviderLimits(root) {
+        const provider = this._provider;
+        const reading = this._providerData?.[provider];
+        if (reading?.fetched_at) {
+            if (provider === PROVIDER_CODEX) this._buildCodexPlan(root, reading);
+            this._buildLimitGroups(root, provider, reading);
+        } else {
+            root.add_child(label(
+                this._providerFetching ? 'READING LIMITS…' : `NO SIGNAL — ${reading?.error ?? 'no reading yet'}`,
+                'aiu-muted', { style: 'margin-bottom: 14px;' }));
+        }
+        root.add_child(divider());
+        this._buildProviderActivity(root, provider, reading);
+        root.add_child(divider());
+        root.add_child(this._buildProviderFooter(reading));
+    }
+
+    _buildCodexPlan(root, reading) {
+        root.add_child(label('PLAN', 'aiu-section'));
+        const row = hbox('aiu-row');
+        const left = vbox('', { x_expand: true });
+        left.add_child(label(planName(reading.plan), 'aiu-row-title'));
+        const windows = reading.limits?.length > 0;
+        left.add_child(label(windows
+            ? 'Limits below reset on their own; credits cover what goes beyond them'
+            : 'This plan has no 5-hour or weekly window: usage is paid with workspace credits', 'aiu-row-sub'));
+        row.add_child(left);
+
+        const { available, unlimited, balance } = reading.credits ?? {};
+        const [text, style] = reading.blocked ? ['LIMIT REACHED', 'aiu-state-bad']
+            : unlimited ? ['UNLIMITED', 'aiu-state-good']
+                : balance ? [`${balance} CREDITS`, 'aiu-state-good']
+                    : available ? ['CREDITS AVAILABLE', 'aiu-state-good'] : ['NO CREDITS', 'aiu-state-dim'];
+        row.add_child(label(text, `aiu-state ${style}`, { y_align: Clutter.ActorAlign.CENTER }));
+        root.add_child(row);
+
+        const cap = reading.spend_cap;
+        if (cap && Number.isFinite(cap.percent)) {
+            const resets = Number.isFinite(cap.resets_at) ? humanUntil(new Date(cap.resets_at * 1000).toISOString()) : '';
+            root.add_child(progressRow('Spend cap',
+                [`${cap.used} of ${cap.limit} ${cap.unit}`, resets].filter(Boolean).join(' · '), cap.percent));
+        }
+    }
+
+    _buildLimitGroups(root, provider, reading) {
+        for (const { scope, models, items } of limitGroups(provider, reading)) {
+            root.add_child(label((scope || 'Limits').toUpperCase(), 'aiu-section',
+                models ? { style: 'margin-bottom: 2px;' } : {}));
+            if (models) root.add_child(label(models, 'aiu-muted', { style: 'margin-bottom: 12px;' }));
+            for (const item of items)
+                root.add_child(progressRow(item.label, this._providerLimitNote(provider, item, reading.fetched_at), item.percent));
+        }
+    }
+
+    _providerLimitNote(provider, item, readAt) {
+        if (item.percent === 0) return 'Nothing used, the full quota is available';
+        const lines = [[humanUntil(item.resets_at), burnRateMessage(item, this._history.get(item.key) ?? [])]
+            .filter(Boolean).join(' · ')];
+        if (provider === PROVIDER_AGY && item.resets_at && item.minutes && this._tokenIndex) {
+            // Up to the reading the percentage comes from, not up to now.
+            const reset = new Date(item.resets_at).getTime();
+            const end = new Date(Math.min(reset, readAt * 1000));
+            const total = this._tokenIndex.filtered(provider)
+                .tokensBetween(new Date(reset - item.minutes * 60_000), end, (model) => agyLimitCovers(item.id, model));
+            const rate = tokensPerPercent(total, item.percent);
+            if (rate !== null && total > 0)
+                lines.push(`≈ ${formatTokens(rate)} tokens per 1% · ${formatTokens(total)} this cycle`);
+        }
+        return lines.join('\n');
+    }
+
+    _buildProviderActivity(root, provider, reading) {
+        const index = this._tokenIndex?.filtered(provider) ?? null;
+        // Codex reports the whole account; Antigravity has only local records.
+        const account = provider === PROVIDER_CODEX && reading?.daily?.length > 0;
+        const series = (days) => (account ? accountSeries(reading.daily, days) : indexSeries(index, days));
+        const longest = series(ACTIVITY_PERIODS[1]);
+        const allTime = account ? reading.lifetime_tokens : index?.all.total;
+
+        root.add_child(buildActivity({
+            totals: [
+                ['TODAY', seriesTotal(longest, 1)],
+                ['LAST 7 DAYS', seriesTotal(longest, 7)],
+                ['LAST 30 DAYS', seriesTotal(longest)],
+                [account ? 'LIFETIME' : 'ALL TIME', allTime ?? 0],
+            ],
+            series: series(this._activityDays),
+            days: this._activityDays,
+            scopeNote: account ? 'WHOLE ACCOUNT, EVERY DEVICE' : 'THIS MACHINE ONLY',
+            models: index ? this._modelTotals(index, this._activityDays) : [],
+            onDays: (days) => {
+                this._activityDays = days;
+                this._buildPopup();
+            },
+        }));
+    }
+
+    _modelTotals(index, days) {
+        const today = new Date();
+        return index.range(addDays(today, 1 - days), days).topModels(METRICS[0])
+            .map(([key, tokens]) => [shortModelName(index.modelName(key)), tokens]);
+    }
+
+    _buildProviderFooter(reading) {
+        const fetchedAt = reading?.fetched_at ? new Date(reading.fetched_at * 1000) : null;
+        const stale = fetchedAt && (Date.now() - fetchedAt.getTime()) / 1000 > PROVIDER_STALE_AFTER;
+        const problem = reading?.error ?? (stale ? 'reading is old' : null);
+        const text = this._providerFetching ? 'SYNCING…'
+            : `LAST SYNC ${timeAgo(fetchedAt).toUpperCase()}${problem ? ` · ${problem}` : ''}`;
+        return this._footer(text, Boolean(problem) && !this._providerFetching, () => {
+            this._fetchProviders();
+            this._scanTokens();
+            this._buildPopup();
+        });
+    }
+
+    _footer(text, alert, onRefresh) {
+        const footer = hbox('aiu-footer');
+        footer.add_child(label(text, alert ? 'aiu-alert' : 'aiu-muted', { y_align: Clutter.ActorAlign.CENTER }));
+        footer.add_child(new St.Widget({ x_expand: true }));
+        const refreshBtn = new St.Button({
+            label: '↻',
+            style_class: 'aiu-icon-button',
+            can_focus: true,
+            track_hover: true,
+        });
+        refreshBtn.connect('clicked', onRefresh);
+        footer.add_child(refreshBtn);
+        return footer;
     }
 
     _buildLimits(root) {
@@ -1066,7 +1186,7 @@ export default class AiUsageExtension extends Extension {
             }
         }
 
-        this._buildCycles(root);
+        this._buildCycles(root, boosts.length > 0);
 
         // ── Additional features ───────────────────────────────────────────
         if (d.daily_routines) {
@@ -1086,28 +1206,17 @@ export default class AiUsageExtension extends Extension {
         // ── Footer ────────────────────────────────────────────────────────
         root.add_child(divider());
 
-        const footer = hbox('aiu-footer');
         const ageSec = this._fetchedAt
             ? (Date.now() - this._fetchedAt.getTime()) / 1000 : Infinity;
         const stale  = ageSec > STALE_AFTER;
-        footer.add_child(label(
+        root.add_child(this._footer(
             `LAST SYNC ${timeAgo(this._fetchedAt).toUpperCase()}${stale ? ' · FETCHER STALLED' : ''}`,
-            stale ? 'aiu-alert' : 'aiu-muted', { y_align: Clutter.ActorAlign.CENTER }));
-        footer.add_child(new St.Widget({ x_expand: true }));
-        const refreshBtn = new St.Button({
-            label: '↻',
-            style_class: 'aiu-icon-button',
-            can_focus: true,
-            track_hover: true,
-        });
-        refreshBtn.connect('clicked', () => {
-            this._fetchNow();
-            // Rebuild immediately so "Last updated" timestamp refreshes at once
-            this._refresh();
-            this._buildPopup();
-        });
-        footer.add_child(refreshBtn);
-        root.add_child(footer);
+            stale, () => {
+                this._fetchNow();
+                // Rebuild immediately so "Last updated" timestamp refreshes at once
+                this._refresh();
+                this._buildPopup();
+            }));
     }
 
     // "≈ 47.9M tokens per 1% · 4.41B this cycle" — local transcripts only, so
@@ -1121,8 +1230,8 @@ export default class AiUsageExtension extends Extension {
         return `≈ ${formatTokens(rate)} tokens per 1% · ${formatTokens(total)} this cycle`;
     }
 
-    _buildCycles(root) {
-        const calendar = this._cycleCalendar.build(this._tokenIndex);
+    _buildCycles(root, compact) {
+        const calendar = this._cycleCalendar.build(this._tokenIndex, compact);
         if (calendar.get_n_children() === 0) return;
         root.add_child(calendar);
         root.add_child(label(
@@ -1146,11 +1255,12 @@ export default class AiUsageExtension extends Extension {
     // ── cleanup ────────────────────────────────────────────────────────────
 
     disable() {
-        for (const id of [this._timer, this._tokenTimer]) {
+        for (const id of [this._timer, this._tokenTimer, this._providerTimer]) {
             if (id !== null) GLib.source_remove(id);
         }
         this._timer      = null;
         this._tokenTimer = null;
+        this._providerTimer = null;
         this._cancellable?.cancel();
         this._cancellable = null;
         Main.panel._leftBox.disconnectObject(this);
@@ -1160,8 +1270,9 @@ export default class AiUsageExtension extends Extension {
         this._sheddable  = null;
         this._shed       = null;
         // A scan left running would keep writing the shared index after disable().
-        for (const proc of this._tokenProcs ?? []) proc.force_exit();
-        this._tokenProcs = null;
+        // SIGTERM rather than SIGKILL lets provider-limits.py stop the tools it started.
+        for (const proc of this._scriptProcs ?? []) proc.send_signal(SIGTERM);
+        this._scriptProcs = null;
         if (this._monitor) {
             if (this._monitorId) this._monitor.disconnect(this._monitorId);
             this._monitor.cancel();
@@ -1175,6 +1286,8 @@ export default class AiUsageExtension extends Extension {
         this._tray          = null;
         this._menuItem      = null;
         this._menuRoot      = null;
+        this._strip         = null;
+        this._providerData  = null;
         this._panelBar        = null;
         this._sessionLabel    = null;
         this._timeLabel       = null;

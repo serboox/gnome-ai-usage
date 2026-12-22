@@ -45,6 +45,10 @@ const ROW_HEAD_WIDTH = 52;
 const GRID_WIDTH = 560;
 const DETAIL_METER_WIDTH = 222;
 const DETAIL_MODELS = 5;
+const MAX_MODEL_CHIPS = 8;
+// Models of this tool need no prefix when several tools are shown together.
+const DEFAULT_SOURCE = 'claude';
+const CYCLE_SOURCES = [null, DEFAULT_SOURCE];
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
@@ -97,10 +101,14 @@ function percentText(part, whole) {
 }
 
 export class TokenCalendar {
-    constructor({ onExport, onRescan }) {
+    constructor({ onExport, onRescan, onFilter }) {
         this._onExport = onExport;
         this._onRescan = onRescan;
+        this._onFilter = onFilter;
+        this._base = null;
         this._index = null;
+        this._source = null;
+        this._line = null;
         this._view = VIEW_MONTH;
         this._metric = T.METRICS[0];
         this._anchor = startOfDay(new Date());
@@ -114,8 +122,43 @@ export class TokenCalendar {
     }
 
     setIndex(index) {
-        this._index = index;
+        this._base = index;
+        this._applyFilter();
         this.render();
+    }
+
+    // The index as filtered on screen.
+    get index() {
+        return this._index;
+    }
+
+    // Takes effect on the next setIndex() or render(); null shows every tool.
+    setSource(source) {
+        if (source === this._source) return;
+        this._source = source;
+        this._line = null;
+        this._applyFilter();
+    }
+
+    _applyFilter() {
+        this._index = this._base?.filtered(this._source, this._line) ?? null;
+    }
+
+    _setLine(line) {
+        this._line = line;
+        this._applyFilter();
+        this.render();
+        this._onFilter?.();
+    }
+
+    // Models to export, or null when nothing is filtered out.
+    get exportModels() {
+        if (this._source === null && this._line === null) return null;
+        return [...(this._index?.all.models.keys() ?? [])];
+    }
+
+    get filterName() {
+        return [this._source, this._line].filter(Boolean).join('-');
     }
 
     setStatus(text, alert = false) {
@@ -140,7 +183,7 @@ export class TokenCalendar {
         if (!this._index) {
             this.actor.add_child(label('INDEXING TRANSCRIPTS…', 'aiu-section'));
             this.actor.add_child(label(
-                'Token history is built from local Claude Code and Codex transcripts.',
+                'Token history is built from local Claude Code, Codex and Antigravity transcripts.',
                 'aiu-muted'));
             this.actor.add_child(this._buildFooter());
             return;
@@ -148,6 +191,8 @@ export class TokenCalendar {
 
         this.actor.add_child(this._buildCards());
         this.actor.add_child(this._buildToolbar());
+        const modelFilter = this._buildModelFilter();
+        if (modelFilter) this.actor.add_child(modelFilter);
         this.actor.add_child(this._buildNav());
 
         const body = hbox('aiu-body');
@@ -215,6 +260,23 @@ export class TokenCalendar {
                 this._metric = metric;
                 this.render();
             }));
+        }
+        return row;
+    }
+
+    // Pointless with a single model line, so the row is left out then.
+    _buildModelFilter() {
+        const lines = this._base.filtered(this._source).modelLines().map(([line]) => line);
+        if (lines.length < 2) return null;
+        const shown = lines.slice(0, MAX_MODEL_CHIPS);
+        if (this._line !== null && !shown.includes(this._line)) shown.push(this._line);
+
+        const row = hbox('aiu-toolbar');
+        row.add_child(label('MODEL', 'aiu-filter-label', { y_align: Clutter.ActorAlign.CENTER }));
+        for (const line of [null, ...shown]) {
+            const active = line === this._line ? ' aiu-chip-active' : '';
+            row.add_child(button(line === null ? 'ANY' : line.toUpperCase(), `aiu-chip${active}`,
+                () => this._setLine(line === this._line ? null : line)));
         }
         return row;
     }
@@ -726,7 +788,7 @@ export class TokenCalendar {
             for (const [model, value] of models.slice(0, DETAIL_MODELS)) {
                 const source = this._index.sourceOf(model);
                 const short = T.shortModelName(this._index.modelName(model));
-                const name = source === 'codex' ? `codex · ${short}` : short;
+                const name = this._source === null && source !== DEFAULT_SOURCE ? `${source} · ${short}` : short;
                 this._detailRow(panel, name, value, total, 'aiu-fill-model', false);
             }
         }
@@ -770,7 +832,10 @@ export class TokenCalendar {
         const exportLabel = label('EXPORT CSV', 'aiu-footer-label');
         exportLabel.y_align = Clutter.ActorAlign.CENTER;
         row.add_child(exportLabel);
-        for (const gran of EXPORT_GRANULARITIES)
+        // Weekly cycles are recorded for Claude only.
+        const granularities = EXPORT_GRANULARITIES.filter((gran) =>
+            gran !== 'cycle' || CYCLE_SOURCES.includes(this._source));
+        for (const gran of granularities)
             row.add_child(button(gran === 'cycle' ? 'CYCLES' : gran.toUpperCase(), 'aiu-chip', () => this._onExport(gran)));
 
         row.add_child(spacer());

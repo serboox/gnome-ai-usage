@@ -17,7 +17,7 @@
 }
 
 .aiu-root {
-    min-width: 860px;
+    min-width: 904px;
     padding: 18px 20px 16px 20px;
     color: #f0f7ff;
     font-family: monospace; /* St rejects a quoted family list */
@@ -148,7 +148,6 @@
 .aiu-footer-label {
     font-size: 12px;
     font-weight: 800;
-    letter-spacing: 2px;
     color: #8aa2b8;
 }
 
@@ -653,4 +652,122 @@
 
 .aiu-cycle-state-live {
     color: #4df3ff;
+}
+
+/* Provider switch */
+
+.aiu-strip {
+    spacing: 10px;
+    margin-bottom: 16px;
+}
+
+.aiu-provider {
+    padding: 8px 12px;
+    background-color: #06080d;
+    border: 1px solid #1d2a38;
+    border-radius: 0;
+    color: #8aa2b8;
+    transition-duration: 150ms;
+}
+
+.aiu-provider:hover,
+.aiu-provider:focus {
+    border-color: #55697e;
+}
+
+.aiu-provider-active,
+.aiu-provider-active:hover,
+.aiu-provider-active:focus {
+    border-color: #00e5ff;
+    background-color: rgba(0, 229, 255, 0.08);
+    color: #f0f7ff;
+}
+
+.aiu-provider-row {
+    spacing: 10px;
+}
+
+.aiu-provider-name {
+    font-size: 12px;
+    font-weight: 800;
+}
+
+.aiu-provider-note {
+    font-size: 10px;
+    color: #7d8ea3;
+    margin-top: 2px;
+}
+
+.aiu-provider-value {
+    font-size: 17px;
+    font-weight: 800;
+    color: #f0f7ff;
+}
+
+.aiu-filter-label {
+    font-size: 10px;
+    font-weight: bold;
+    color: #55697e;
+    padding-right: 4px;
+}
+
+/* Codex and Antigravity screens */
+
+.aiu-state {
+    font-size: 13px;
+    font-weight: bold;
+}
+
+.aiu-state-good { color: #7ed99f; }
+.aiu-state-bad  { color: #e08a9a; }
+.aiu-state-dim  { color: #7d8ea3; }
+
+.aiu-activity {
+    spacing: 8px;
+    margin-bottom: 14px;
+}
+
+.aiu-chart-readout {
+    font-size: 11px;
+    color: #8aa2b8;
+    text-align: right;
+    margin-top: 4px;
+}
+
+.aiu-chart-bar {
+    background-color: #00b8cc;
+}
+
+.aiu-chart-column:hover .aiu-chart-bar {
+    background-color: #e6b24a;
+}
+
+.aiu-chart-cut {
+    background-color: #e6b24a;
+}
+
+.aiu-chart-empty {
+    background-color: #1d2a38;
+}
+
+.aiu-model-row {
+    spacing: 14px;
+}
+
+.aiu-model-meter {
+    height: 6px;
+    background-color: #111a24;
+}
+
+.aiu-model-fill {
+    height: 6px;
+    background-color: #7ed99f;
+}
+
+.aiu-model-value {
+    font-size: 12px;
+    font-weight: bold;
+    color: #f0f7ff;
+    min-width: 110px;
+    text-align: right;
 }
