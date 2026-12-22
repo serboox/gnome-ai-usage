@@ -2,6 +2,7 @@ import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
+import Meta from 'gi://Meta';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -10,9 +11,10 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import { TokenCalendar } from './calendar.js';
 import { CycleCalendar } from './cycles.js';
 import { hexToRgb, severityColor } from './colors.js';
+import { planPanelFit } from './panelfit.js';
 import {
     TokenIndex, formatTokens, formatCount, limitId,
-    sumTokens, tokensPerPercent, MONTH_NAMES,
+    sumTokens, tokensPerPercent, formatMoney, MONTH_NAMES,
 } from './tokens.js';
 
 const HOME        = GLib.get_home_dir();
@@ -29,6 +31,7 @@ const TOKEN_SCAN_ON_OPEN_AFTER = 60; // opening the tokens tab rescans older sta
 const BAR_WIDTH     = 320;   // px, popup progress bar
 const BAR_SEGMENTS  = 32;
 const PANEL_BAR_SEGMENTS = 8;
+const PANEL_CHIP_SPACING = 7; // px between the items of the panel chip
 const CLAUDE_COLOR  = '#D4875F';
 const BAR_TRACK     = '#111A24';
 // The same mint as the low-usage severity green; the bolt icon tells them apart.
@@ -284,15 +287,6 @@ function burnRateMessage(item, history) {
     }
 
     return message;
-}
-
-// Convert a minor-unit integer amount (cents) into a "$708.71"-style string.
-function formatMoney(amountMinor, exponent, currency) {
-    if (!Number.isFinite(amountMinor)) return null;
-    const exp    = Number.isFinite(exponent) ? exponent : 2;
-    const amount = amountMinor / Math.pow(10, exp);
-    const symbol = (currency ?? 'USD') === 'USD' ? '$' : `${currency ?? ''} `;
-    return `${symbol}${amount.toFixed(exp)}`;
 }
 
 // Prefer the structured `spend.used` block; fall back to the legacy
@@ -595,7 +589,7 @@ export default class AiUsageExtension extends Extension {
         Main.panel._addToPanelBox('claude-usage', this._tray, -1, Main.panel._leftBox);
 
         const box = new St.BoxLayout({
-            style: 'spacing: 7px; padding: 0 6px;',
+            style: `spacing: ${PANEL_CHIP_SPACING}px;`,
             y_align: Clutter.ActorAlign.CENTER,
         });
         this._tray.add_child(box);
@@ -625,6 +619,15 @@ export default class AiUsageExtension extends Extension {
         this._boostBox.add_child(this._boostTimeLabel);
         this._boostBox.visible = false;
         box.add_child(this._boostBox);
+
+        // The panel gives the left box only half of what the clock leaves, so
+        // the chip gives up these parts, in this order, rather than let the
+        // panel ellipsize its digits.
+        this._sheddable = [this._panelBar, this._sessionTokensLabel];
+        this._shed = new Set();
+        this._fitLaterId = 0;
+        for (const panelBox of [Main.panel._leftBox, Main.panel._centerBox])
+            panelBox.connectObject('notify::allocation', () => this._queueFit(), this);
 
         this._tray.menu.actor.add_style_class_name('aiu-boxpointer');
         this._tray.menu.box.add_style_class_name('aiu-menu-box');
@@ -695,9 +698,53 @@ export default class AiUsageExtension extends Extension {
         const show = (actor, item) => {
             const cycle = item ? this._tokenIndex?.currentCycle(item.limitId) : null;
             actor.set_text(cycle ? `· Σ${formatTokens(sumTokens(cycle.tokens))}` : '');
-            actor.visible = cycle !== null;
         };
         show(this._sessionTokensLabel, limits.find((l) => l.group === 'session'));
+        this._syncSheddable();
+        this._queueFit();
+    }
+
+    // ── panel width ────────────────────────────────────────────────────────
+
+    _isWanted(part) {
+        return part !== this._sessionTokensLabel || part.get_text() !== '';
+    }
+
+    _syncSheddable() {
+        for (const part of this._sheddable)
+            part.visible = this._isWanted(part) && !this._shed.has(part);
+    }
+
+    // Runs before the frame is drawn, so no frame shows squeezed digits.
+    _queueFit() {
+        if (this._fitLaterId || !this._tray) return;
+        this._fitLaterId = global.compositor.get_laters().add(
+            Meta.LaterType.BEFORE_REDRAW,
+            () => {
+                this._fitLaterId = 0;
+                this._fitToPanel();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _fitToPanel() {
+        if (!this._tray) return;
+        // The panel hands the left box floor(side width) and starts the centre
+        // box at ceil(side width), hence the pixel.
+        const budget = Main.panel._centerBox.x - 1;
+        if (budget <= 0) return;
+
+        const [, natural] = Main.panel._leftBox.get_preferred_width(-1);
+        const parts = this._sheddable.filter((part) => this._isWanted(part));
+        const shown = planPanelFit(budget - Math.ceil(natural), parts.map((part) => ({
+            width: part.get_preferred_width(-1)[1] + PANEL_CHIP_SPACING,
+            shown: !this._shed.has(part),
+        })));
+        parts.forEach((part, i) => {
+            if (shown[i]) this._shed.delete(part);
+            else this._shed.add(part);
+        });
+        this._syncSheddable();
     }
 
     _refresh() {
@@ -1079,7 +1126,7 @@ export default class AiUsageExtension extends Extension {
         if (calendar.get_n_children() === 0) return;
         root.add_child(calendar);
         root.add_child(label(
-            'Tokens come from this machine only; percent is the highest value seen in the cycle.',
+            'Tokens come from this machine only; percent is the latest reading of the cycle.',
             'aiu-muted', { style: 'margin: 6px 0 14px 0;' }));
     }
 
@@ -1106,6 +1153,12 @@ export default class AiUsageExtension extends Extension {
         this._tokenTimer = null;
         this._cancellable?.cancel();
         this._cancellable = null;
+        Main.panel._leftBox.disconnectObject(this);
+        Main.panel._centerBox.disconnectObject(this);
+        if (this._fitLaterId) global.compositor.get_laters().remove(this._fitLaterId);
+        this._fitLaterId = 0;
+        this._sheddable  = null;
+        this._shed       = null;
         // A scan left running would keep writing the shared index after disable().
         for (const proc of this._tokenProcs ?? []) proc.force_exit();
         this._tokenProcs = null;

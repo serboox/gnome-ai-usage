@@ -573,7 +573,7 @@
 }
 
 .aiu-cycle-row {
-    spacing: 12px;
+    spacing: 8px;
 }
 
 .aiu-cycle-item {
@@ -630,6 +630,14 @@
     font-size: 12px;
     font-weight: 600;
     color: #f0f7ff;
+}
+
+.aiu-cycle-extra {
+    color: #e6b24a;
+}
+
+.aiu-cycle-reset {
+    color: #e08a9a;
 }
 
 .aiu-cycle-dim {

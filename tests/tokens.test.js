@@ -79,5 +79,8 @@ eq([T.slotOf(new Date(2026, 0, 1), slots.base), T.slotOf(new Date(2026, 8, 21, 2
 eq([T.gridYear(new Date(2025, 11, 29, 20)), T.gridYear(new Date(2025, 11, 22)), T.gridYear(new Date(2026, 5, 1))],
     [2026, 2025, 2026], 'late-December week belongs to the next grid');
 
+eq([T.formatMoney(76, 2, 'USD'), T.formatMoney(1250, 2, 'EUR'), T.formatMoney(null, 2, 'USD')],
+    ['$0.76', 'EUR 12.50', null], 'money from minor units');
+
 print(failures ? `${failures} failure(s)` : 'all tests passed');
 if (failures) System.exit(1);

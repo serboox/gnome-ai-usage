@@ -4,17 +4,19 @@ import Clutter from 'gi://Clutter';
 import * as T from './tokens.js';
 import { severityColor } from './colors.js';
 
-const METER_WIDTH = 170;
+const METER_WIDTH = 130;
 const LIST_MAX_HEIGHT = 250;
 const SHORT_MONTHS = T.MONTH_NAMES.map((m) => m.slice(0, 3));
 
 const COLUMNS = [
     { title: 'WK',           width: 40 },
-    { title: 'PERIOD',       width: 150 },
+    { title: 'PERIOD',       width: 120 },
     { title: 'WEEKLY LIMIT', width: METER_WIDTH + 60 },
-    { title: 'TOKENS',       width: 80, right: true },
-    { title: 'PER 1%',       width: 80, right: true },
-    { title: 'STATE',        width: 130 },
+    { title: 'TOKENS',       width: 68, right: true },
+    { title: 'PER 1%',       width: 68, right: true },
+    { title: 'EXTRA',        width: 64, right: true },
+    { title: 'RESETS',       width: 52, right: true },
+    { title: 'STATE',        width: 108 },
 ];
 
 function label(text, styleClass, props = {}) {
@@ -47,6 +49,16 @@ function cycleState(cycle, current) {
     return `SEEN ${shortDay(new Date(cycle.last_sample * 1000))}`;
 }
 
+// Zero is shown as a dash so a real charge or reset stands out.
+function extraText(cycle, unit) {
+    if (!(cycle.spend > 0)) return '—';
+    return T.formatMoney(cycle.spend, unit?.exponent, unit?.currency) ?? '—';
+}
+
+function resetsText(cycle) {
+    return cycle.resets > 0 ? `${cycle.resets}` : '—';
+}
+
 function cell(text, styleClass, column) {
     const props = { width: column.width, y_align: Clutter.ActorAlign.CENTER };
     if (column.right) props.style = 'text-align: right;';
@@ -61,6 +73,7 @@ export class CycleCalendar {
 
     build(index) {
         this._index = index;
+        this._spendUnit = index?.spendUnit ?? null;
         const cycles = index?.cycles(T.LIMIT_WEEKLY_ALL) ?? [];
         const root = vbox('aiu-cycles');
         if (cycles.length === 0) return root;
@@ -114,7 +127,16 @@ export class CycleCalendar {
         const average = known.length ? known.reduce((sum, c) => sum + c.percent, 0) / known.length : null;
         const total = yearCycles.reduce((sum, c) => sum + T.sumTokens(c.tokens), 0);
         const cycleWord = yearCycles.length === 1 ? 'cycle' : 'cycles';
-        const summary = `${yearCycles.length} ${cycleWord}${average === null ? '' : ` · avg ${Math.round(average)}%`} · ${T.formatTokens(total)}`;
+        const spend = yearCycles.reduce((sum, c) => sum + (c.spend ?? 0), 0);
+        const resets = yearCycles.reduce((sum, c) => sum + (c.resets ?? 0), 0);
+        const parts = [
+            `${yearCycles.length} ${cycleWord}`,
+            ...(average === null ? [] : [`avg ${Math.round(average)}%`]),
+            T.formatTokens(total),
+            ...(spend > 0 ? [`${T.formatMoney(spend, this._spendUnit?.exponent, this._spendUnit?.currency)} extra`] : []),
+            ...(resets > 0 ? [`${resets} ${resets === 1 ? 'reset' : 'resets'}`] : []),
+        ];
+        const summary = parts.join(' · ');
         // The summary sits left of the arrows, so paging never moves the arrows.
         row.add_child(label(summary, 'aiu-nav-total', { y_align: Clutter.ActorAlign.CENTER, style: 'margin-right: 12px;' }));
         row.add_child(arrow('‹', -1));
@@ -174,7 +196,7 @@ export class CycleCalendar {
         const total = T.sumTokens(cycle.tokens);
         const rate = T.tokensPerPercent(total, cycle.percent);
         const known = Number.isFinite(cycle.percent);
-        const [week, period, limit, tokens, perPercent, state] = COLUMNS;
+        const [week, period, limit, tokens, perPercent, extra, resets, state] = COLUMNS;
 
         const row = hbox('aiu-cycle-row', { x_expand: true });
         row.add_child(cell(`W${String(T.slotOf(start, base) + 1).padStart(2, '0')}`, 'aiu-cycle-week', week));
@@ -201,6 +223,10 @@ export class CycleCalendar {
 
         row.add_child(cell(T.formatTokens(total), 'aiu-cycle-num', tokens));
         row.add_child(cell(rate === null ? '—' : T.formatTokens(rate), 'aiu-cycle-num aiu-cycle-dim', perPercent));
+        const spent = cycle.spend > 0;
+        row.add_child(cell(extraText(cycle, this._spendUnit), `aiu-cycle-num${spent ? ' aiu-cycle-extra' : ' aiu-cycle-dim'}`, extra));
+        const reset = cycle.resets > 0;
+        row.add_child(cell(resetsText(cycle), `aiu-cycle-num${reset ? ' aiu-cycle-reset' : ' aiu-cycle-dim'}`, resets));
         row.add_child(cell(cycleState(cycle, current), `aiu-cycle-state${current ? ' aiu-cycle-state-live' : ''}`, state));
 
         const button = new St.Button({
@@ -237,5 +263,13 @@ export class CycleCalendar {
             `${T.formatCount(messages)} responses`,
         ];
         panel.add_child(label(parts.join(' · '), 'aiu-detail-note'));
+
+        const extras = [];
+        if (cycle.spend > 0)
+            extras.push(`extra usage spend ${T.formatMoney(cycle.spend, this._spendUnit?.exponent, this._spendUnit?.currency)}`);
+        if (cycle.resets > 0)
+            extras.push(`${cycle.resets} ${cycle.resets === 1 ? 'early reset' : 'early resets'}`);
+        if (extras.length)
+            panel.add_child(label(extras.join(' · '), 'aiu-detail-note'));
     }
 }

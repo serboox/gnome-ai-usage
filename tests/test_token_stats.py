@@ -5,7 +5,9 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "token-stats.py"
@@ -138,6 +140,13 @@ class TokenStatsTest(unittest.TestCase):
         cycles = self.run_script()["cycles"]["weekly_all"]
         self.assertEqual([c["percent"] for c in cycles if c["percent"] is not None], [45.0])
 
+    def test_early_reset_lowers_the_cycle_percent(self):
+        (self.projects / "a.jsonl").write_text(
+            self.hook_line(97, 600, "2026-09-28T17:00:00Z") +
+            self.hook_line(32, 300, "2026-09-28T17:00:00Z"))
+        self.assertEqual(self.run_script()["cycles"]["weekly_all"][-1]["percent"], 32.0)
+        self.assertEqual(self.run_script()["cycles"]["weekly_all"][-1]["percent"], 32.0)
+
     def test_scoped_hook_limit_maps_to_model_family(self):
         (self.projects / "a.jsonl").write_text(
             self.hook_line(10, 600, "2026-09-28T17:00:00Z", limit="seven_day_fable") +
@@ -168,6 +177,49 @@ class TokenStatsTest(unittest.TestCase):
         self.assertEqual(cycles[-2]["end"], 1790614800 - 7 * 86400)
         self.assertIsNone(cycles[-2]["percent"])
         self.assertEqual(sum(cycles[-2]["tokens"][:4]), 1111)
+
+    def write_usage(self, amount, exponent=2, seconds_ago=0):
+        (self.home / ".claude").mkdir(exist_ok=True)
+        resets_at = datetime.now(timezone.utc) + timedelta(days=3)
+        (self.home / ".claude" / "usage.json").write_text(json.dumps({
+            "seven_day": {"utilization": 10, "resets_at": resets_at.isoformat()},
+            "spend": {"used": {"amount_minor": amount, "currency": "USD", "exponent": exponent}}}))
+        stamp = time.time() - seconds_ago
+        os.utime(self.home / ".claude" / "usage.json", (stamp, stamp))
+
+    def test_early_reset_inside_a_cycle_is_counted(self):
+        (self.projects / "a.jsonl").write_text(
+            self.hook_line(70, 60 * 24 * 5, "2026-09-28T17:00:00Z") +
+            self.hook_line(10, 60 * 24 * 4, "2026-09-28T17:00:00Z") +
+            self.hook_line(11, 60 * 24 * 3, "2026-09-28T17:00:00Z") +
+            self.hook_line(40, 60 * 24 * 2, "2026-09-28T17:00:00Z") +
+            self.hook_line(20, 60 * 24, "2026-09-28T17:00:00Z"))
+        current = self.run_script()["cycles"]["weekly_all"][-1]
+        self.assertEqual(current["resets"], 2)
+
+    def test_one_point_dip_is_not_a_reset(self):
+        (self.projects / "a.jsonl").write_text(
+            self.hook_line(50, 60 * 24 * 2, "2026-09-28T17:00:00Z") +
+            self.hook_line(49, 60 * 24, "2026-09-28T17:00:00Z"))
+        self.assertEqual(self.run_script()["cycles"]["weekly_all"][-1]["resets"], 0)
+
+    def test_extra_usage_spend_is_attributed_to_its_cycle(self):
+        self.write_usage(76, seconds_ago=30)
+        stats = self.run_script()
+        self.assertEqual(stats["spend_unit"], {"currency": "USD", "exponent": 2})
+        cycle = stats["cycles"]["weekly_all"][-1]
+        self.assertEqual(cycle["spend"], 76)
+        self.assertEqual(self.run_script()["cycles"]["weekly_all"][-1]["spend"], 76)
+        self.write_usage(100, seconds_ago=20)
+        self.assertEqual(self.run_script()["cycles"]["weekly_all"][-1]["spend"], 100)
+        self.write_usage(30, seconds_ago=10)
+        self.assertEqual(self.run_script()["cycles"]["weekly_all"][-1]["spend"], 130)
+
+    def test_no_spend_block_means_no_unit(self):
+        (self.projects / "a.jsonl").write_text(self.hook_line(40, 600, "2026-09-28T17:00:00Z"))
+        stats = self.run_script()
+        self.assertIsNone(stats["spend_unit"])
+        self.assertEqual(stats["cycles"]["weekly_all"][-1]["spend"], 0)
 
     def test_schema_upgrade_keeps_rows_of_pruned_transcripts(self):
         path = self.projects / "a.jsonl"

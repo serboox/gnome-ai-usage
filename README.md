@@ -12,6 +12,7 @@ A GNOME Shell extension that shows AI service usage limits in the panel, left of
   - Supports full range: `2mo5d` · `1d6h` · `3h54m` · `42m` · `↺`
 - **Temporary boost chip** — a bolt plus `+50% · 16d` in the panel while a promotional limit boost is running, in a cool accent so it never reads as a warning
 - **Tokens spent in the current session window** after the session percentage and its reset time (`12% · 3h54m · Σ50.5M`), from local transcripts
+- **Digits are never truncated** — the panel gives the left box only half of what the clock leaves, so when neighbouring indicators crowd it the chip drops the progress bar first and the token count second, and brings them back once there is room
 - **Popup on click** with two tabs: **LIMITS** (current session + weekly limits per model) and **TOKENS** (token history heatmap)
 - **Auto-refresh** every 30 seconds from `~/.claude/usage.json`
 - **Manual refresh button** (↺) in the popup
@@ -183,18 +184,25 @@ two places, because no usage API keeps one:
   transcripts do;
 - `~/.claude/usage.json`, sampled on every scan from now on.
 
-The percent is the highest value seen in the cycle. A finished cycle whose last sample landed more
+The percent is the latest reading of the cycle, so an early reset lowers it. A finished cycle whose last sample landed more
 than a day before its reset is shown as a lower bound (`≥91%`); a cycle with no sample at all has
 its bounds inferred by stepping back 7 days from a known reset and shows tokens only. Tokens come
 from this machine only, so usage on other devices or on claude.ai makes the real cost per percent
 higher than shown. **EXPORT CSV › CYCLES** writes the same data with every token column.
+
+The **EXTRA** column is the extra-usage spend of the cycle and **RESETS** counts early limit
+resets: readings that fall by 5 points or more inside one cycle. Spend is not exposed as history by
+any API, so each change of the reading in `usage.json` is stored in the `spend_samples` table and
+the per-cycle figure is the sum of the increases inside the cycle (a lower reading means the counter
+restarted and counts in full). Spend therefore starts accumulating from the first scan after this
+feature was installed; resets are derived from the stored limit samples and cover all history.
 
 Every computed cycle (weekly and 5-hour sessions) is stored in the `cycles` table of the index, and
 within an unchanged cycle window a recomputation can only raise its stored values (if the window
 itself moved, the new token counts replace the old ones), so the history survives changes to how
 cycles are derived as well as pruned transcripts.
 
-Tests: `gjs -m tests/tokens.test.js`, `gjs -m tests/colors.test.js` and `python3 -m unittest discover -s tests`.
+Tests: `gjs -m tests/tokens.test.js`, `gjs -m tests/colors.test.js`, `gjs -m tests/panelfit.test.js` and `python3 -m unittest discover -s tests`.
 
 ## fetch-usage.sh
 

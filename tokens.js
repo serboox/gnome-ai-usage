@@ -97,6 +97,15 @@ export function formatTokens(value) {
     return String(Math.round(value));
 }
 
+// Convert a minor-unit integer amount (cents) into a "$708.71"-style string.
+export function formatMoney(amountMinor, exponent, currency) {
+    if (!Number.isFinite(amountMinor)) return null;
+    const exp    = Number.isFinite(exponent) ? exponent : 2;
+    const amount = amountMinor / Math.pow(10, exp);
+    const symbol = (currency ?? 'USD') === 'USD' ? '$' : `${currency ?? ''} `;
+    return `${symbol}${amount.toFixed(exp)}`;
+}
+
 export function formatCount(value) {
     return Math.round(value ?? 0).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
@@ -243,6 +252,7 @@ export class TokenIndex {
         this._scales = new Map();
         this.all = new Aggregate();
         this._cycles = payload?.cycles ?? {};
+        this.spendUnit = payload?.spend_unit ?? null;
 
         for (const [key, models] of Object.entries(payload?.hours ?? {})) {
             const day = key.slice(0, 10);

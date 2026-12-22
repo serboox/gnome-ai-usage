@@ -86,6 +86,12 @@ CREATE TABLE IF NOT EXISTS limit_samples (
     utilization REAL NOT NULL,
     PRIMARY KEY (limit_id, resets_at, ts)
 );
+CREATE TABLE IF NOT EXISTS spend_samples (
+    ts           INTEGER PRIMARY KEY,
+    currency     TEXT NOT NULL,
+    exponent     INTEGER NOT NULL,
+    amount_minor INTEGER NOT NULL
+);
 """
 
 
@@ -109,6 +115,9 @@ HOOK_EVENT = "SessionStart"
 # Two readings of one reset can drift across a rounding boundary; ends closer
 # than this are the same reset.
 RESET_MERGE_WINDOW = 30 * 60
+# A weekly reading that falls this many points inside one cycle means the limit was reset early.
+RESET_DROP_POINTS = 5
+DEFAULT_EXPONENT = 2
 # Pre-limits[] usage.json keys, with the utilization field they carry.
 LEGACY_USAGE_KEYS = {
     "five_hour": SESSION,
@@ -189,12 +198,20 @@ def usage_limit_id(item):
     return None
 
 
-def live_samples():
-    """Current utilization from the fetcher's usage.json, stamped with its mtime."""
+def read_usage_file():
+    """The fetcher's usage.json and the time it was written, or (None, None)."""
     try:
         data = json.loads(USAGE_PATH.read_text())
         taken = int(USAGE_PATH.stat().st_mtime)
     except (OSError, ValueError):
+        return None, None
+    return (data, taken) if isinstance(data, dict) else (None, None)
+
+
+def live_samples():
+    """Current utilization from the fetcher's usage.json, stamped with its mtime."""
+    data, taken = read_usage_file()
+    if data is None:
         return []
     readings = []
     if isinstance(data.get("limits"), list) and data["limits"]:
@@ -212,6 +229,37 @@ def live_samples():
         if limit_id and resets_at is not None and isinstance(percent, (int, float)):
             samples.append((limit_id, round_reset(resets_at), taken, float(percent)))
     return samples
+
+
+def live_spend():
+    """Extra-usage spend from usage.json as (ts, currency, exponent, amount_minor), or None."""
+    data, taken = read_usage_file()
+    if data is None:
+        return None
+    used = (data.get("spend") or {}).get("used")
+    if isinstance(used, dict) and isinstance(used.get("amount_minor"), (int, float)):
+        amount, currency, exponent = used["amount_minor"], used.get("currency"), used.get("exponent")
+    else:
+        extra = data.get("extra_usage")
+        if not isinstance(extra, dict) or not isinstance(extra.get("used_credits"), (int, float)):
+            return None
+        amount, currency, exponent = extra["used_credits"], extra.get("currency"), extra.get("decimal_places")
+    if amount < 0:
+        return None
+    return (taken, currency or "USD",
+            exponent if isinstance(exponent, int) else DEFAULT_EXPONENT, int(round(amount)))
+
+
+def save_spend(db, sample):
+    """Store a reading only when it differs from the previous one: usage.json is rewritten every minute."""
+    if sample is None:
+        return
+    last = db.execute(
+        "-- name: LastSpendSample :one\n"
+        "SELECT currency, exponent, amount_minor FROM spend_samples ORDER BY ts DESC LIMIT 1").fetchone()
+    if last != sample[1:]:
+        db.execute("-- name: SaveSpendSample :exec\n"
+                   "INSERT OR REPLACE INTO spend_samples VALUES (?, ?, ?, ?)", sample)
 
 
 def iter_new_lines(path, offset):
@@ -361,6 +409,7 @@ def scan(db):
                 for path in sorted(root.rglob("*.jsonl")):
                     scanned += scan_file(db, path, source)
     save_samples(db, live_samples())
+    save_spend(db, live_spend())
     db.commit()
     return scanned
 
@@ -417,7 +466,11 @@ def inferred_weekly_ends(sampled_ends, first_ts):
 
 
 def merge_close_ends(by_end):
-    """Fold resets closer than RESET_MERGE_WINDOW into the most sampled one."""
+    """Fold resets closer than RESET_MERGE_WINDOW into the most sampled one.
+
+    The percent is the latest reading, not the peak: after an early reset the
+    peak no longer describes the limit.
+    """
     merged = {}
     group = []
 
@@ -426,7 +479,7 @@ def merge_close_ends(by_end):
             return
         end = max(group, key=lambda e: (by_end[e][2], e))
         merged[end] = (
-            max(by_end[e][0] for e in group),
+            by_end[max(group, key=lambda e: by_end[e][1])][0],
             max(by_end[e][1] for e in group),
             sum(by_end[e][2] for e in group),
         )
@@ -446,7 +499,7 @@ def build_cycles(db, now):
     sampled = {}
     for limit_id, resets_at, percent, last_ts, count in db.execute(
         "-- name: SampledResets :many\n"
-        "SELECT limit_id, resets_at, MAX(utilization), MAX(ts), COUNT(*) "
+        "SELECT limit_id, resets_at, utilization, MAX(ts), COUNT(*) "
         "FROM limit_samples GROUP BY limit_id, resets_at"
     ):
         sampled.setdefault(limit_id, {})[resets_at] = (percent, last_ts, count)
@@ -494,7 +547,8 @@ SAVE_CYCLE_SQL = (
     "INSERT INTO cycles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(limit_id, cycle_key) DO UPDATE SET "
     "percent = CASE WHEN excluded.percent IS NULL THEN percent "
-    "WHEN percent IS NULL THEN excluded.percent ELSE max(percent, excluded.percent) END, "
+    "WHEN percent IS NULL OR last_sample IS NULL OR excluded.last_sample >= last_sample "
+    "THEN excluded.percent ELSE percent END, "
     "final = max(final, excluded.final), "
     "samples = max(samples, excluded.samples), "
     "last_sample = CASE WHEN excluded.last_sample IS NULL THEN last_sample "
@@ -563,6 +617,51 @@ def refresh_cycles(db):
     return load_cycles(db)
 
 
+def count_resets(db, limit_id, end):
+    """Early resets inside the cycle that ends at `end`: readings that fall by RESET_DROP_POINTS or more."""
+    count = 0
+    previous = None
+    for (percent,) in db.execute(
+        "-- name: CycleReadings :many\n"
+        "SELECT utilization FROM limit_samples WHERE limit_id = ? AND resets_at BETWEEN ? AND ? ORDER BY ts",
+        (limit_id, end - RESET_MERGE_WINDOW, end + RESET_MERGE_WINDOW),
+    ):
+        if previous is not None and previous - percent >= RESET_DROP_POINTS:
+            count += 1
+        previous = percent
+    return count
+
+
+def spend_increments(db):
+    """([(ts, minor units added)], (currency, exponent)) for the most recent currency on record.
+
+    The counter can restart (a new billing period), so a lower reading counts in full.
+    """
+    rows = db.execute(
+        "-- name: SpendSamples :many\n"
+        "SELECT ts, currency, exponent, amount_minor FROM spend_samples ORDER BY ts").fetchall()
+    if not rows:
+        return [], None
+    unit = rows[-1][1:3]
+    increments = []
+    previous = 0
+    for ts, currency, exponent, amount in rows:
+        if (currency, exponent) != unit:
+            continue
+        increments.append((ts, amount - previous if amount >= previous else amount))
+        previous = amount
+    return increments, unit
+
+
+def annotate_cycles(db, records):
+    """Add the number of early resets and the extra-usage spend to each weekly cycle."""
+    increments, _ = spend_increments(db)
+    for cycle in records:
+        cycle["resets"] = count_resets(db, WEEKLY_ALL, cycle["end"])
+        cycle["spend"] = sum(delta for ts, delta in increments if cycle["start"] <= ts < cycle["end"])
+    return records
+
+
 def write_stats(db):
     hours = {}
     models = {}
@@ -573,6 +672,10 @@ def write_stats(db):
         models[key] = {"source": source, "model": model}
     first, last, count = db.execute(
         "-- name: MessageSpan :one\nSELECT MIN(ts), MAX(ts), COUNT(*) FROM messages").fetchone()
+    cycles = refresh_cycles(db)
+    if WEEKLY_ALL in cycles:
+        annotate_cycles(db, cycles[WEEKLY_ALL])
+    unit = spend_increments(db)[1]
     payload = {
         "version": 2,
         "generated_at": int(time.time()),
@@ -584,7 +687,8 @@ def write_stats(db):
         "hours": hours,
         # Sessions are stored in full but only the latest is needed on screen.
         "cycles": {limit_id: records[-1:] if limit_id == SESSION else records
-                   for limit_id, records in refresh_cycles(db).items()},
+                   for limit_id, records in cycles.items()},
+        "spend_unit": {"currency": unit[0], "exponent": unit[1]} if unit else None,
     }
     temporary = STATS_PATH.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(payload, separators=(",", ":")))
